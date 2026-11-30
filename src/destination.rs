@@ -1,7 +1,8 @@
 use aws_sdk_cloudfront::types::{InvalidationBatch, Paths};
+use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata};
 use aws_sdk_s3::primitives::ByteStream;
 use std::fs::File;
-use std::io::{Error, Read};
+use std::io::{Error, ErrorKind, Read};
 use std::path::Path;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -189,37 +190,112 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
+/// Semver prefixes of the public repositories bucket (`bundles/` followed by
+/// a digit, e.g. `bundles/26.9.2-rc1/`) are write-once: the bucket policy
+/// denies a PutObject there unless it carries `If-None-Match: *`.
+/// `bundles/dev/` and every other root stay unconditional.
+fn is_write_once_key(key: &str) -> bool {
+    key.strip_prefix("bundles/")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+impl S3Destination {
+    /// A conditional PUT got 412: the key already exists. Identical content
+    /// (same size and MD5 = ETag of a single-part upload) counts as uploaded,
+    /// so re-running the same sync succeeds; anything else is an error.
+    /// Re-reads `file` so the upload path holds a single buffer.
+    fn verify_existing(&self, key: &str, file: &mut File) -> Result<(), Error> {
+        let mut buf = Vec::new();
+        file.seek_to_start()?;
+        file.read_to_end(&mut buf)?;
+        let head =
+            crate::retry::retry_with_backoff(self.max_retries, self.retry_sleep, "head", || {
+                block_on(
+                    self.s3_client
+                        .head_object()
+                        .bucket(&self.s3_bucket)
+                        .key(key)
+                        .send(),
+                )
+                .map_err(|e| DisplayErrorContext(e).to_string())
+            })
+            .map_err(std::io::Error::other)?;
+
+        let md5 = openssl::hash::hash(openssl::hash::MessageDigest::md5(), &buf)?;
+        let local_etag = data_encoding::HEXLOWER.encode(&md5);
+        let remote_etag = head.e_tag().unwrap_or_default().trim_matches('"');
+        let remote_size = head.content_length().unwrap_or(-1);
+
+        if remote_size == buf.len() as i64 && remote_etag == local_etag {
+            log::info!("{} already exists with identical content, skipping", key);
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "{} already exists in a write-once prefix with different content \
+                     (remote {} bytes, etag {}; local {} bytes, md5 {})",
+                    key,
+                    remote_size,
+                    remote_etag,
+                    buf.len(),
+                    local_etag
+                ),
+            ))
+        }
+    }
+}
+
 impl Destination for S3Destination {
     fn upload(&mut self, path: &str, mut file: File) -> Result<(), Error> {
-        crate::retry::retry_with_backoff(self.max_retries, self.retry_sleep, "upload", || {
-            // Read file into memory for the upload body
-            let mut buf = Vec::new();
-            file.seek_to_start()?;
-            file.read_to_end(&mut buf)?;
-            let body = ByteStream::from(buf);
+        let key = self.s3_path(path);
+        let write_once = is_write_once_key(&key);
 
-            log::info!(
-                "uploading {}/{}/{}",
-                &self.s3_endpoint,
-                self.s3_bucket,
-                &self.s3_path(path)
-            );
+        // Ok(false): the key already exists (412 on a conditional PUT). Not
+        // retried: the outcome cannot change.
+        let created =
+            crate::retry::retry_with_backoff(self.max_retries, self.retry_sleep, "upload", || {
+                // Read the file into memory for the upload body; the buffer is
+                // moved into the ByteStream, so only one copy is held.
+                let mut buf = Vec::new();
+                file.seek_to_start()?;
+                file.read_to_end(&mut buf)?;
 
-            let result = block_on(
-                self.s3_client
-                    .put_object()
-                    .bucket(&self.s3_bucket)
-                    .key(self.s3_path(path))
-                    .body(body)
-                    .send(),
-            );
+                log::info!("uploading {}/{}/{}", self.s3_endpoint, self.s3_bucket, key);
 
-            match result {
-                Ok(_) => Ok(()),
-                Err(e) => Err(std::io::Error::other(format!("upload failed: {}", e))),
-            }
-        })
-        .map_err(std::io::Error::other)
+                let result = block_on(
+                    self.s3_client
+                        .put_object()
+                        .bucket(&self.s3_bucket)
+                        .key(&key)
+                        .set_if_none_match(write_once.then(|| "*".to_string()))
+                        .body(ByteStream::from(buf))
+                        .send(),
+                );
+
+                match result {
+                    Ok(_) => Ok(true),
+                    Err(e)
+                        if write_once
+                            && e.as_service_error().and_then(|se| se.code())
+                                == Some("PreconditionFailed") =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(std::io::Error::other(format!(
+                        "upload failed: {}",
+                        DisplayErrorContext(e)
+                    ))),
+                }
+            })
+            .map_err(std::io::Error::other)?;
+
+        if created {
+            Ok(())
+        } else {
+            self.verify_existing(&key, &mut file)
+        }
     }
 
     fn delete(&mut self, path: &str) -> Result<(), Error> {
@@ -405,8 +481,158 @@ impl Destination for MemoryDestination {
 
 #[cfg(test)]
 mod tests {
-    use super::S3Destination;
+    use super::{is_write_once_key, Destination, S3Destination};
+    use aws_sdk_s3::error::ErrorMetadata;
+    use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+    use aws_sdk_s3::operation::put_object::{PutObjectError, PutObjectOutput};
+    use aws_sdk_s3::Client;
+    use aws_smithy_mocks::{create_mock_http_client, mock, MockResponseInterceptor, Rule};
+    use std::io::{ErrorKind, Write};
     use std::time::Duration;
+
+    const CONTENT: &[u8] = b"package bytes";
+    // md5(CONTENT)
+    const CONTENT_MD5: &str = "92b5ee36dd2ec180e12bf3344f9cf676";
+
+    /// S3Destination whose client answers only from `rules` (MatchAny): a
+    /// request no rule matches fails the upload.
+    fn mocked_destination(path: &str, rules: &[&Rule]) -> S3Destination {
+        let interceptor = rules
+            .iter()
+            .fold(MockResponseInterceptor::new(), |i, r| i.with_rule(r));
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "key", "secret", None, None, "test",
+            ))
+            .region(aws_sdk_s3::config::Region::new("eu-west-1"))
+            .http_client(create_mock_http_client())
+            .interceptor(interceptor)
+            .build();
+        S3Destination {
+            path: path.into(),
+            s3_bucket: "bucket".into(),
+            s3_endpoint: "https://s3.eu-west-1.amazonaws.com".into(),
+            cloudfront_arn: None,
+            max_retries: 1,
+            retry_sleep: Duration::ZERO,
+            s3_client: Client::from_conf(config),
+            cloudfront_client: None,
+        }
+    }
+
+    fn content_file() -> std::fs::File {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(CONTENT).unwrap();
+        f
+    }
+
+    fn put(
+        key: &'static str,
+        conditional: bool,
+    ) -> aws_smithy_mocks::RuleBuilder<
+        aws_sdk_s3::operation::put_object::PutObjectInput,
+        PutObjectOutput,
+        PutObjectError,
+    > {
+        mock!(Client::put_object).match_requests(move |r| {
+            r.key() == Some(key) && (r.if_none_match() == Some("*")) == conditional
+        })
+    }
+
+    fn precondition_failed() -> PutObjectError {
+        PutObjectError::generic(ErrorMetadata::builder().code("PreconditionFailed").build())
+    }
+
+    fn head(key: &'static str, size: i64, etag: &'static str) -> Rule {
+        mock!(Client::head_object)
+            .match_requests(move |r| r.key() == Some(key))
+            .then_output(move || {
+                HeadObjectOutput::builder()
+                    .content_length(size)
+                    .e_tag(format!("\"{}\"", etag))
+                    .build()
+            })
+    }
+
+    #[test]
+    fn write_once_keys_are_digit_led_bundles() {
+        assert!(is_write_once_key(
+            "bundles/26.9.2/rhel9/repodata/repomd.xml"
+        ));
+        assert!(is_write_once_key("bundles/26.9.2-rc1/ubuntu/pool/a.deb"));
+        assert!(!is_write_once_key("bundles/dev/rhel9/repodata/repomd.xml"));
+        assert!(!is_write_once_key("bundles/rhel9/repodata/repomd.xml"));
+        assert!(!is_write_once_key("release/ubuntu/dists/jammy/InRelease"));
+        assert!(!is_write_once_key("26.9.2/bundles/x"));
+        assert!(!is_write_once_key("bundles/"));
+    }
+
+    #[test]
+    fn new_key_in_semver_prefix_is_conditional() {
+        let rule = put("bundles/26.9.9/rhel9/a.rpm", true)
+            .then_output(|| PutObjectOutput::builder().build());
+        let mut d = mocked_destination("bundles/26.9.9/rhel9", &[&rule]);
+        d.upload("a.rpm", content_file()).unwrap();
+        assert_eq!(1, rule.num_calls());
+    }
+
+    #[test]
+    fn existing_identical_key_counts_as_uploaded() {
+        let put_rule = put("bundles/26.9.9/rhel9/a.rpm", true).then_error(precondition_failed);
+        let head_rule = head(
+            "bundles/26.9.9/rhel9/a.rpm",
+            CONTENT.len() as i64,
+            CONTENT_MD5,
+        );
+        let mut d = mocked_destination("bundles/26.9.9/rhel9", &[&put_rule, &head_rule]);
+        d.upload("a.rpm", content_file()).unwrap();
+        assert_eq!(1, put_rule.num_calls());
+        assert_eq!(1, head_rule.num_calls());
+    }
+
+    #[test]
+    fn existing_key_with_different_content_fails_naming_the_key() {
+        let put_rule = put("bundles/26.9.9/rhel9/a.rpm", true).then_error(precondition_failed);
+        let head_rule = head(
+            "bundles/26.9.9/rhel9/a.rpm",
+            CONTENT.len() as i64,
+            "00000000000000000000000000000000",
+        );
+        let mut d = mocked_destination("bundles/26.9.9/rhel9", &[&put_rule, &head_rule]);
+        let err = d.upload("a.rpm", content_file()).unwrap_err();
+        assert_eq!(ErrorKind::AlreadyExists, err.kind());
+        assert!(err.to_string().contains("bundles/26.9.9/rhel9/a.rpm"));
+    }
+
+    #[test]
+    fn existing_key_with_different_size_fails() {
+        let put_rule = put("bundles/26.9.9/rhel9/a.rpm", true).then_error(precondition_failed);
+        let head_rule = head("bundles/26.9.9/rhel9/a.rpm", 1, CONTENT_MD5);
+        let mut d = mocked_destination("bundles/26.9.9/rhel9", &[&put_rule, &head_rule]);
+        let err = d.upload("a.rpm", content_file()).unwrap_err();
+        assert_eq!(ErrorKind::AlreadyExists, err.kind());
+    }
+
+    #[test]
+    fn other_prefixes_stay_unconditional() {
+        for (prefix, key) in [
+            ("bundles/dev/rhel9", "bundles/dev/rhel9/a.rpm"),
+            ("release/rhel9", "release/rhel9/a.rpm"),
+        ] {
+            let rule = put(key, false).then_output(|| PutObjectOutput::builder().build());
+            let mut d = mocked_destination(prefix, &[&rule]);
+            d.upload("a.rpm", content_file()).unwrap();
+            assert_eq!(1, rule.num_calls());
+        }
+    }
+
+    #[test]
+    fn precondition_failed_outside_semver_prefix_is_an_error() {
+        let rule = put("bundles/dev/rhel9/a.rpm", false).then_error(precondition_failed);
+        let mut d = mocked_destination("bundles/dev/rhel9", &[&rule]);
+        assert!(d.upload("a.rpm", content_file()).is_err());
+    }
 
     fn destination(path: &str) -> S3Destination {
         S3Destination::new(
