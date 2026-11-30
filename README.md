@@ -63,6 +63,18 @@ binary, so no TLS library is installed. It compiles nothing, so
 In CI the binary comes from the pipeline's `Build` stage via the shared pod
 workspace.
 
+### Release
+
+Releases are cut by semantic-release on every push to `main`, from
+[Conventional Commits](https://www.conventionalcommits.org/): `feat` is a minor
+release, `fix`, `refactor` and `docs` a patch, a breaking change a major;
+`chore`, `test` and `ci` do not release. A leading Jira key, as in a squashed
+`[IN-1325] feat(s3): ...` PR title, is accepted. It bumps `version` in `Cargo.toml` and
+`Cargo.lock`, publishes the release notes as a GitHub release, and pushes a
+bare `X.Y.Z` tag. The tag build pushes the `registry.dev.zextras.com/ci/reposync:X.Y.Z` image.
+
+Do not bump the version or create tags by hand.
+
 ## Usage
 
 ```

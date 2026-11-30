@@ -1,0 +1,38 @@
+{
+  "branches": ["main"],
+  "tagFormat": "${version}",
+  "plugins": [
+    ["@semantic-release/commit-analyzer", {
+      "preset": "conventionalcommits",
+      "parserOpts": {
+        "headerPattern": "^(?:\\[[A-Z][A-Z0-9]+-\\d+\\] )?(\\w*)(?:\\((.*)\\))?!?: (.*)$",
+        "breakingHeaderPattern": "^(?:\\[[A-Z][A-Z0-9]+-\\d+\\] )?(\\w*)(?:\\((.*)\\))?!: (.*)$"
+      },
+      "releaseRules": [
+        { "type": "feat", "release": "minor" },
+        { "type": "fix", "release": "patch" },
+        { "type": "refactor", "release": "patch" },
+        { "type": "docs", "release": "patch" },
+        { "type": "chore", "release": false },
+        { "type": "test", "release": false },
+        { "type": "ci", "release": false },
+        { "breaking": true, "release": "major" }
+      ]
+    }],
+    ["@semantic-release/release-notes-generator", {
+      "preset": "conventionalcommits",
+      "parserOpts": {
+        "headerPattern": "^(?:\\[[A-Z][A-Z0-9]+-\\d+\\] )?(\\w*)(?:\\((.*)\\))?!?: (.*)$",
+        "breakingHeaderPattern": "^(?:\\[[A-Z][A-Z0-9]+-\\d+\\] )?(\\w*)(?:\\((.*)\\))?!: (.*)$"
+      }
+    }],
+    ["@semantic-release/exec", {
+      "prepareCmd": "sed -i 's/^version = \".*\"/version = \"${nextRelease.version}\"/' Cargo.toml && sed -i '/^name = \"reposync\"$/{n;s/^version = \".*\"/version = \"${nextRelease.version}\"/}' Cargo.lock"
+    }],
+    ["@semantic-release/git", {
+      "assets": ["Cargo.toml", "Cargo.lock"],
+      "message": "chore(release): ${nextRelease.version}\n\n${nextRelease.notes}"
+    }],
+    "@semantic-release/github"
+  ]
+}

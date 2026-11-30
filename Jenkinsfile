@@ -1,5 +1,5 @@
 library(
-    identifier: 'jenkins-lib-common@v4.9.1',
+    identifier: 'jenkins-lib-common@v5.5.5',
     retriever: modernSCM([
         $class: 'GitSCMSource',
         credentialsId: 'jenkins-integration-with-github-account',
@@ -28,6 +28,11 @@ pipeline {
                 gitMetadata()
             }
         }
+        stage('Skip CI') {
+            steps {
+                script { semanticRelease.guard() }
+            }
+        }
         stage('Security Scan') {
             steps { gitleaksStage() }
         }
@@ -43,6 +48,18 @@ pipeline {
                 container('rust') {
                     sh 'cargo test'
                 }
+            }
+        }
+        stage('Release') {
+            when {
+                branch 'main'
+            }
+            steps {
+                // Computes the next version from conventional commits, bumps
+                // Cargo.toml/Cargo.lock, creates the GitHub release and pushes the bare
+                // X.Y.Z tag. The tag push triggers a separate build that runs
+                // the Docker stage below.
+                semanticRelease()
             }
         }
         stage('Docker') {
