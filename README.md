@@ -21,11 +21,11 @@ Operations are ordered to minimize the impact of interrupted syncs. As long as s
 ### Sync steps
 
 1. Download source repository indexes and diff against the last known state.
-2. For each new or modified package: download, validate checksum, write to destination.
-3. Upload new indexes **after** all packages are written — every package referenced in the new index is already available.
-4. Delete old indexes and removed packages.
-5. Invalidate the CloudFront cache (if configured), **last** — an invalidation only purges objects written before its `CreateTime`, so it has to follow every upload and delete of the run.
-6. Persist the new indexes locally for the next sync cycle.
+1. For each new or modified package: download, validate checksum, write to destination.
+1. Upload new indexes **after** all packages are written — every package referenced in the new index is already available.
+1. Delete old indexes and removed packages.
+1. Invalidate the CloudFront cache (if configured), **last** — an invalidation only purges objects written before its `CreateTime`, so it has to follow every upload and delete of the run.
+1. Persist the new indexes locally for the next sync cycle.
 
 If any step fails (checksum mismatch, I/O error, etc.) the sync is aborted and local state is not updated — the next run starts from scratch.
 
@@ -126,11 +126,11 @@ starting http server, listening on 127.0.0.1:8080
 
 #### HTTP API
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/health` | Health check (returns 200 or 503) |
-| `GET` | `/repository/{repo}` | Repository sync status |
-| `POST` | `/repository/{repo}/sync` | Trigger a synchronization |
+| Method | Path                      | Description                       |
+| ------ | ------------------------- | --------------------------------- |
+| `GET`  | `/health`                 | Health check (returns 200 or 503) |
+| `GET`  | `/repository/{repo}`      | Repository sync status            |
+| `POST` | `/repository/{repo}/sync` | Trigger a synchronization         |
 
 Example:
 
@@ -201,13 +201,21 @@ repo:
 
 See [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) and [CloudFront endpoints](https://docs.aws.amazon.com/general/latest/gr/cf_region.html), or provide a custom URL for S3-compatible storage.
 
+### Write-once semver prefixes
+
+Uploads to a key under `bundles/` followed by a digit (`bundles/26.9.2/`, `bundles/26.9.2-rc1/`) carry `If-None-Match: *`, because the public repositories bucket denies unconditional writes there. Every other prefix, `bundles/dev/` included, is written unconditionally.
+
+When S3 answers 412 (the key exists), reposync compares the object with the local file by size and ETag (MD5). Identical content counts as uploaded, so re-running the same sync completes a half-published prefix. Different content fails the sync with an error naming the key.
+
+Reposync mirrors the source indexes byte for byte, so a re-run against an unchanged source uploads the same bytes. A source rebuilt with new index files (new `Release` timestamp or signature) cannot be synced into a prefix that already holds the old ones.
+
 ### CloudFront cache invalidation
 
 When `cloudfront_distribution_id` is set, a sync that changed anything issues exactly one invalidation path: the repository index directory as a recursive wildcard, prefixed with the destination `path`.
 
-| Source kind | Invalidation path |
-|-------------|-------------------|
-| `debian`    | `/<path>/dists/*` |
+| Source kind | Invalidation path    |
+| ----------- | -------------------- |
+| `debian`    | `/<path>/dists/*`    |
 | `redhat`    | `/<path>/repodata/*` |
 
 One wildcard rather than a list of changed files, because:

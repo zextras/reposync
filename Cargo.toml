@@ -46,4 +46,5 @@ url = "2.1"
 xml-rs = "1.0"
 
 [dev-dependencies]
+aws-smithy-mocks = "0.2.6"
 mockall = "0.15"
