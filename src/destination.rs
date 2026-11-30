@@ -204,7 +204,11 @@ impl S3Destination {
     /// A conditional PUT got 412: the key already exists. Identical content
     /// (same size and MD5 = ETag of a single-part upload) counts as uploaded,
     /// so re-running the same sync succeeds; anything else is an error.
-    fn verify_existing(&self, key: &str, buf: &[u8]) -> Result<(), Error> {
+    /// Re-reads `file` so the upload path holds a single buffer.
+    fn verify_existing(&self, key: &str, file: &mut File) -> Result<(), Error> {
+        let mut buf = Vec::new();
+        file.seek_to_start()?;
+        file.read_to_end(&mut buf)?;
         let head =
             crate::retry::retry_with_backoff(self.max_retries, self.retry_sleep, "head", || {
                 block_on(
@@ -218,7 +222,7 @@ impl S3Destination {
             })
             .map_err(std::io::Error::other)?;
 
-        let md5 = openssl::hash::hash(openssl::hash::MessageDigest::md5(), buf)?;
+        let md5 = openssl::hash::hash(openssl::hash::MessageDigest::md5(), &buf)?;
         let local_etag = data_encoding::HEXLOWER.encode(&md5);
         let remote_etag = head.e_tag().unwrap_or_default().trim_matches('"');
         let remote_size = head.content_length().unwrap_or(-1);
@@ -248,14 +252,16 @@ impl Destination for S3Destination {
         let key = self.s3_path(path);
         let write_once = is_write_once_key(&key);
 
-        let mut buf = Vec::new();
-        file.seek_to_start()?;
-        file.read_to_end(&mut buf)?;
-
         // Ok(false): the key already exists (412 on a conditional PUT). Not
         // retried: the outcome cannot change.
         let created =
             crate::retry::retry_with_backoff(self.max_retries, self.retry_sleep, "upload", || {
+                // Read the file into memory for the upload body; the buffer is
+                // moved into the ByteStream, so only one copy is held.
+                let mut buf = Vec::new();
+                file.seek_to_start()?;
+                file.read_to_end(&mut buf)?;
+
                 log::info!("uploading {}/{}/{}", self.s3_endpoint, self.s3_bucket, key);
 
                 let result = block_on(
@@ -264,7 +270,7 @@ impl Destination for S3Destination {
                         .bucket(&self.s3_bucket)
                         .key(&key)
                         .set_if_none_match(write_once.then(|| "*".to_string()))
-                        .body(ByteStream::from(buf.clone()))
+                        .body(ByteStream::from(buf))
                         .send(),
                 );
 
@@ -288,7 +294,7 @@ impl Destination for S3Destination {
         if created {
             Ok(())
         } else {
-            self.verify_existing(&key, &buf)
+            self.verify_existing(&key, &mut file)
         }
     }
 
